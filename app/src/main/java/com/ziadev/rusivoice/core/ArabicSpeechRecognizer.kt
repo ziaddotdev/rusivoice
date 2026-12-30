@@ -8,10 +8,12 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 
 /**
- * Wraps Android's built-in SpeechRecognizer, fixed to Egyptian Arabic (ar-EG).
- * Uses whatever recognition service the device provides (usually Google's).
- * When no recognizer exists, [isAvailable] is false and the UI falls back to
- * typed Arabic.
+ * Wraps Android's built-in SpeechRecognizer for Arabic.
+ *
+ * Tries ar-EG first, then plain ar, then ar-SA, because many ROMs ship a
+ * recognizer that supports only the base language. When the service rejects
+ * every candidate the caller is told once, so the UI can fall back to typing
+ * instead of looping on errors.
  */
 class ArabicSpeechRecognizer(private val context: Context) {
 
@@ -19,9 +21,11 @@ class ArabicSpeechRecognizer(private val context: Context) {
     var onPartial: (String) -> Unit = {}
     var onFinal: (String) -> Unit = {}
     var onError: (String) -> Unit = {}
+    var onLanguageUnsupported: (String) -> Unit = {}
     var onEnd: () -> Unit = {}
 
     private var recognizer: SpeechRecognizer? = null
+    private var candidateIndex = 0
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) = onReady()
@@ -30,7 +34,18 @@ class ArabicSpeechRecognizer(private val context: Context) {
         override fun onBufferReceived(buffer: ByteArray?) = Unit
         override fun onEndOfSpeech() = onEnd()
 
-        override fun onError(error: Int) = onError(messageFor(error))
+        override fun onError(error: Int) {
+            if (isLanguageError(error) && candidateIndex < CANDIDATES.lastIndex) {
+                candidateIndex++
+                startWith(CANDIDATES[candidateIndex])
+                return
+            }
+            if (isLanguageError(error)) {
+                onLanguageUnsupported(messageFor(error))
+                return
+            }
+            onError(messageFor(error))
+        }
 
         override fun onResults(results: Bundle?) {
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -57,15 +72,20 @@ class ArabicSpeechRecognizer(private val context: Context) {
 
     fun start() {
         if (!isAvailable(context)) {
-            onError("الجهاز مفيهوش خدمة تعرّف على الكلام. اكتب العربي في الخانة اللي تحت.")
+            onLanguageUnsupported("الجهاز مفيهوش خدمة تعرّف على الكلام. اكتب العربي في الخانة اللي تحت.")
             return
         }
+        candidateIndex = 0
+        startWith(CANDIDATES[0])
+    }
+
+    private fun startWith(language: String) {
         val engine = recognizer ?: SpeechRecognizer.createSpeechRecognizer(context).also {
             it.setRecognitionListener(listener)
             recognizer = it
         }
         try {
-            engine.startListening(intent())
+            engine.startListening(intent(language))
         } catch (e: Exception) {
             onError("مش قادر أبدأ التسجيل: ${e.message ?: "خطأ غير معروف"}")
         }
@@ -93,10 +113,10 @@ class ArabicSpeechRecognizer(private val context: Context) {
         recognizer = null
     }
 
-    private fun intent(): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    private fun intent(language: String): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE, LANGUAGE)
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, LANGUAGE)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language)
         putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
@@ -115,11 +135,23 @@ class ArabicSpeechRecognizer(private val context: Context) {
         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "خدمة التعرف مشغولة. استنى ثانية وجرّب."
         SpeechRecognizer.ERROR_SERVER -> "خدمة التعرف رجّعت خطأ. جرّب تاني."
         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "مفيش كلام اتسمع."
+        ERROR_LANGUAGE_NOT_SUPPORTED -> "خدمة التعرف على الجهاز مش بتدعم عربي. اكتب العربي من الخانة اللي تحت."
+        ERROR_LANGUAGE_UNAVAILABLE -> "اللغة العربية مش متاحة على الجهاز دلوقتي. جرّب تنزّلها من إعدادات الصوت، أو اكتب العربي."
+        ERROR_CANNOT_CHECK_SUPPORT -> "خدمة التعرف مش بترد على استعلام اللغات."
         else -> "خطأ في التعرف على الكلام (كود $error)."
     }
 
     companion object {
         const val LANGUAGE = "ar-EG"
+        val CANDIDATES = listOf("ar-EG", "ar", "ar-SA")
+
+        // Defined in API 31; older services still return the raw numbers.
+        const val ERROR_LANGUAGE_NOT_SUPPORTED = 12
+        const val ERROR_LANGUAGE_UNAVAILABLE = 13
+        const val ERROR_CANNOT_CHECK_SUPPORT = 14
+
+        fun isLanguageError(error: Int): Boolean =
+            error == ERROR_LANGUAGE_NOT_SUPPORTED || error == ERROR_LANGUAGE_UNAVAILABLE
 
         fun isAvailable(context: Context): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
     }

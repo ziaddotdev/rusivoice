@@ -38,6 +38,9 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -53,8 +56,11 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.ziadev.rusivoice.Mode
+import com.ziadev.rusivoice.VoiceOption
 import com.ziadev.rusivoice.Phase
 import com.ziadev.rusivoice.TtsState
 import com.ziadev.rusivoice.UiState
@@ -82,8 +88,15 @@ fun AppScreen(
     onShare: () -> Unit,
     onOpenTtsInstall: () -> Unit,
     onOpenTtsSettings: () -> Unit,
-    onDismissError: () -> Unit
+    onDismissError: () -> Unit,
+    onModeChange: (Mode) -> Unit,
+    onPivotChange: (Boolean) -> Unit,
+    onSaveApiKey: (String) -> Unit,
+    onSelectVoice: (String) -> Unit,
+    onRateChange: (Float) -> Unit,
+    onPitchChange: (Float) -> Unit
 ) {
+    var showSettings by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
@@ -108,7 +121,20 @@ fun AppScreen(
                 .padding(top = 10.dp, bottom = 26.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Header()
+            Header(onSettings = { showSettings = true })
+
+            if (showSettings) {
+                SettingsDialog(
+                    state = state,
+                    onDismiss = { showSettings = false },
+                    onModeChange = onModeChange,
+                    onPivotChange = onPivotChange,
+                    onSaveApiKey = onSaveApiKey,
+                    onSelectVoice = onSelectVoice,
+                    onRateChange = onRateChange,
+                    onPitchChange = onPitchChange
+                )
+            }
 
             Spacer(Modifier.height(18.dp))
             ArabicCard(
@@ -118,7 +144,11 @@ fun AppScreen(
             )
 
             Spacer(Modifier.height(14.dp))
-            MicButton(listening = state.phase == Phase.LISTENING, onClick = onMicClick)
+            MicButton(
+                listening = state.phase == Phase.LISTENING,
+                enabled = state.speechAvailable,
+                onClick = onMicClick
+            )
 
             Spacer(Modifier.height(8.dp))
             Text(
@@ -163,12 +193,13 @@ fun AppScreen(
 
             if (!state.speechAvailable) {
                 Spacer(Modifier.height(14.dp))
-                SpeechFallbackBanner()
+                SpeechFallbackBanner(recognizerPackage = state.recognizerPackage)
             }
 
             Spacer(Modifier.height(10.dp))
             FallbackInput(
                 value = state.arabic,
+                forceOpen = !state.speechAvailable,
                 onValueChange = onArabicEdit,
                 onTranslate = onTranslateClick
             )
@@ -177,7 +208,7 @@ fun AppScreen(
 }
 
 @Composable
-private fun Header() {
+private fun Header(onSettings: () -> Unit) {
     Column(Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -194,6 +225,16 @@ private fun Header() {
                 text = "قولها روسي",
                 style = MaterialTheme.typography.headlineMedium,
                 color = TextMain
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = "⚙",
+                style = MaterialTheme.typography.headlineMedium,
+                color = TextMuted,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onSettings)
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
             )
         }
         Spacer(Modifier.height(8.dp))
@@ -319,7 +360,7 @@ private fun RussianCard(
 }
 
 @Composable
-private fun MicButton(listening: Boolean, onClick: () -> Unit) {
+private fun MicButton(listening: Boolean, enabled: Boolean, onClick: () -> Unit) {
     val transition = rememberInfiniteTransition(label = "mic")
     val pulse by transition.animateFloat(
         initialValue = 1f,
@@ -346,11 +387,17 @@ private fun MicButton(listening: Boolean, onClick: () -> Unit) {
             modifier = Modifier
                 .size(112.dp)
                 .clip(CircleShape)
-                .background(if (listening) YellowDim else Yellow)
+                .background(
+                    when {
+                        !enabled -> Color(0xFF242424)
+                        listening -> YellowDim
+                        else -> Yellow
+                    }
+                )
                 .clickable(onClick = onClick),
             contentAlignment = Alignment.Center
         ) {
-            MicIcon(iconSize = 46.dp, color = Color.Black)
+            MicIcon(iconSize = 46.dp, color = if (enabled) Color.Black else Color(0xFF6B6B6B))
         }
     }
 }
@@ -511,7 +558,12 @@ private fun TtsBanner(onInstall: () -> Unit, onSettings: () -> Unit) {
 }
 
 @Composable
-private fun SpeechFallbackBanner() {
+private fun SpeechFallbackBanner(recognizerPackage: String?) {
+    val text = if (recognizerPackage != null) {
+        "خدمة التعرف على الكلام على الجهاز ($recognizerPackage) مش بتدعم عربي. اكتب العربي من الخانة اللي تحت، والترجمة والنطق هيشتغلوا عادي."
+    } else {
+        "الجهاز مفيهوش خدمة تعرّف على الكلام. اكتب العربي من الخانة اللي تحت، والترجمة والنطق هيشتغلوا عادي."
+    }
     Surface(
         color = Surface1,
         shape = RoundedCornerShape(16.dp),
@@ -519,7 +571,7 @@ private fun SpeechFallbackBanner() {
         modifier = Modifier.fillMaxWidth()
     ) {
         Text(
-            text = "الجهاز مفيهوش خدمة تعرّف على الكلام. اكتب العربي من الخانة اللي تحت، والترجمة والنطق هيشتغلوا عادي.",
+            text = text,
             style = MaterialTheme.typography.bodyMedium,
             color = TextMuted,
             modifier = Modifier.padding(14.dp)
@@ -530,10 +582,11 @@ private fun SpeechFallbackBanner() {
 @Composable
 private fun FallbackInput(
     value: String,
+    forceOpen: Boolean,
     onValueChange: (String) -> Unit,
     onTranslate: () -> Unit
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember(forceOpen) { mutableStateOf(forceOpen) }
 
     Column(Modifier.fillMaxWidth()) {
         TextButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth()) {
@@ -576,12 +629,236 @@ private fun FallbackInput(
     }
 }
 
+@Composable
+private fun SettingsDialog(
+    state: UiState,
+    onDismiss: () -> Unit,
+    onModeChange: (Mode) -> Unit,
+    onPivotChange: (Boolean) -> Unit,
+    onSaveApiKey: (String) -> Unit,
+    onSelectVoice: (String) -> Unit,
+    onRateChange: (Float) -> Unit,
+    onPitchChange: (Float) -> Unit
+) {
+    var key by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Surface1,
+        title = {
+            Text("الإعدادات", style = MaterialTheme.typography.titleLarge, color = TextMain)
+        },
+        text = {
+            Column {
+                Text(
+                    text = "وضع الترجمة",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Yellow
+                )
+                Spacer(Modifier.height(8.dp))
+                ModeOption(
+                    title = "أوفلاين",
+                    subtitle = "ترجمة على الجهاز (ML Kit). بيشتغل من غير نت بعد ما الموديل يتحمّل مرة واحدة.",
+                    selected = state.mode == Mode.OFFLINE,
+                    onClick = { onModeChange(Mode.OFFLINE) }
+                )
+                Spacer(Modifier.height(8.dp))
+                ModeOption(
+                    title = "أونلاين",
+                    subtitle = "ترجمة سحابية بجودة أعلى للعامية. محتاج مفتاح ونت، ولسه بيتجهّز.",
+                    selected = state.mode == Mode.ONLINE,
+                    onClick = { onModeChange(Mode.ONLINE) }
+                )
+
+                if (state.mode == Mode.ONLINE) {
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = key,
+                        onValueChange = { key = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("مفتاح الـAPI", color = TextMuted) },
+                        placeholder = { Text("الصق المفتاح هنا", color = TextMuted) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Yellow,
+                            unfocusedBorderColor = Color(0xFF333333),
+                            focusedTextColor = TextMain,
+                            unfocusedTextColor = TextMain,
+                            cursorColor = Yellow
+                        )
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = if (state.hasApiKey) {
+                            "المفتاح محفوظ على الجهاز. المزوّد لسه مش متحدد، فالوضع الأونلاين هيشتغل بعد ما نختاره."
+                        } else {
+                            "مفيش مفتاح محفوظ. التطبيق هيفضل شغال أوفلاين لحد ما يتحفظ مفتاح."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextMuted
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = { onSaveApiKey(key) },
+                        enabled = key.isNotBlank(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Yellow,
+                            contentColor = Color.Black
+                        )
+                    ) {
+                        Text("احفظ المفتاح", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    text = "الصوت الروسي",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Yellow
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = state.voiceNote
+                        ?: "التطبيق بيختار أعلى جودة، وبيقدّم الصوت الرجولي لو فيه صوت مكتوب عليه كده.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextMuted
+                )
+                Spacer(Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 190.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    state.voices.forEach { voice ->
+                        VoiceRow(
+                            voice = voice,
+                            selected = voice.name == state.selectedVoice,
+                            onClick = { onSelectVoice(voice.name) }
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "سرعة الكلام: " + String.format("%.2f", state.speechRate),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextMain
+                )
+                Slider(
+                    value = state.speechRate,
+                    onValueChange = onRateChange,
+                    valueRange = 0.6f..1.4f
+                )
+                Text(
+                    text = "النبرة: " + String.format("%.2f", state.pitch),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextMain
+                )
+                Slider(
+                    value = state.pitch,
+                    onValueChange = onPitchChange,
+                    valueRange = 0.7f..1.3f
+                )
+
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "ترجمة عبر الإنجليزي",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextMain
+                        )
+                        Text(
+                            text = "عربي ← إنجليزي ← روسي. بينزّل موديلين إضافيين (~60 ميجا) أول مرة.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextMuted
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = state.pivotThroughEnglish,
+                        onCheckedChange = onPivotChange
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("تمام", color = Yellow)
+            }
+        }
+    )
+}
+
+@Composable
+private fun VoiceRow(voice: VoiceOption, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        color = if (selected) Color(0xFF241E00) else Color(0xFF1B1B1B),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, if (selected) Yellow else Color(0xFF2C2C2C)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Text(
+                text = voice.name,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (selected) Yellow else TextMain
+            )
+            Text(
+                text = voice.qualityLabel + " · " + voice.genderLabel + " · " +
+                    if (voice.needsNetwork) "محتاج نت" else "شغال أوفلاين",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextMuted
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModeOption(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = if (selected) Color(0xFF241E00) else Color(0xFF1B1B1B),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, if (selected) Yellow else Color(0xFF2C2C2C)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = if (selected) Yellow else TextMain
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextMuted
+            )
+        }
+    }
+}
+
 private fun statusText(state: UiState, hasMicPermission: Boolean): String = when {
     state.phase == Phase.LISTENING -> "بسمعك… اتكلم عادي"
     state.phase == Phase.TRANSLATING && state.downloadingModel -> "بينزّل موديل الترجمة أول مرة…"
     state.phase == Phase.TRANSLATING -> "بيترجم…"
     state.phase == Phase.SAVING -> "بيجهّز الملف…"
     state.phase == Phase.SPEAKING -> "بيتكلم روسي…"
+    !state.speechAvailable -> "المايك مش متاح — اكتب العربي تحت"
     state.phase == Phase.ERROR -> "حصلت مشكلة"
     state.russian.isNotBlank() -> "جاهز — دوس اسمع"
     !hasMicPermission -> "دوس المايك ووافق على إذن التسجيل"

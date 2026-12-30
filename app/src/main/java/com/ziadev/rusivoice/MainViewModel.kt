@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
 import android.speech.tts.UtteranceProgressListener
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,8 +15,11 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
+import com.ziadev.rusivoice.core.AppSettings
 import com.ziadev.rusivoice.core.ArabicSpeechRecognizer
 import com.ziadev.rusivoice.core.AudioFileStore
+import com.ziadev.rusivoice.core.EgyptianNormalizer
+import com.ziadev.rusivoice.core.SpeechLanguageProbe
 import com.ziadev.rusivoice.core.TtsChunker
 import com.ziadev.rusivoice.core.WavMerger
 import kotlinx.coroutines.CompletableDeferred
@@ -38,6 +42,35 @@ enum class Phase { IDLE, LISTENING, TRANSLATING, SPEAKING, SAVING, ERROR }
 
 enum class TtsState { INIT, READY, MISSING_VOICE, UNAVAILABLE }
 
+enum class Mode { OFFLINE, ONLINE }
+
+enum class Gender { MALE, FEMALE, UNKNOWN }
+
+data class VoiceOption(
+    val name: String,
+    val quality: Int,
+    val needsNetwork: Boolean,
+    val gender: Gender = Gender.UNKNOWN
+) {
+    val qualityLabel: String
+        get() = when (quality) {
+            Voice.QUALITY_VERY_HIGH -> "جودة عالية جداً"
+            Voice.QUALITY_HIGH -> "جودة عالية"
+            Voice.QUALITY_NORMAL -> "جودة متوسطة"
+            Voice.QUALITY_LOW -> "جودة منخفضة"
+            else -> "جودة منخفضة جداً"
+        }
+
+    val shortName: String get() = name.substringAfterLast('-').ifBlank { name }
+
+    val genderLabel: String
+        get() = when (gender) {
+            Gender.MALE -> "غالباً رجولي"
+            Gender.FEMALE -> "غالباً نسائي"
+            Gender.UNKNOWN -> "النوع مش معروف"
+        }
+}
+
 data class UiState(
     val phase: Phase = Phase.IDLE,
     val arabic: String = "",
@@ -48,7 +81,18 @@ data class UiState(
     val ttsState: TtsState = TtsState.INIT,
     val savedPath: String? = null,
     val savedUri: Uri? = null,
-    val downloadingModel: Boolean = false
+    val downloadingModel: Boolean = false,
+    val recognizerPackage: String? = null,
+    val arabicSupported: Boolean? = null,
+    val mode: Mode = Mode.OFFLINE,
+    val pivotThroughEnglish: Boolean = false,
+    val hasApiKey: Boolean = false,
+    val normalizedPreview: String = "",
+    val voices: List<VoiceOption> = emptyList(),
+    val selectedVoice: String? = null,
+    val speechRate: Float = 1f,
+    val pitch: Float = 1f,
+    val voiceNote: String? = null
 ) {
     val canSpeak: Boolean get() = russian.isNotBlank() && phase != Phase.SAVING
 }
@@ -59,6 +103,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         UiState(speechAvailable = ArabicSpeechRecognizer.isAvailable(app))
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
+
+    private val settings = AppSettings(app)
 
     private val translator: Translator = Translation.getClient(
         TranslatorOptions.Builder()
@@ -81,6 +127,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         onError = { message ->
             _state.update { it.copy(phase = Phase.ERROR, error = message) }
         }
+        onLanguageUnsupported = { message ->
+            _state.update {
+                it.copy(
+                    phase = Phase.ERROR,
+                    arabicSupported = false,
+                    speechAvailable = false,
+                    error = message
+                )
+            }
+        }
         onEnd = {
             _state.update { s -> if (s.phase == Phase.LISTENING) s.copy(phase = Phase.IDLE) else s }
         }
@@ -93,8 +149,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var translateJob: Job? = null
     private var lastSavedUri: Uri? = null
 
+    private var arEnTranslator: Translator? = null
+    private var enRuTranslator: Translator? = null
+
     init {
         initTts()
+        probeSpeech()
+        _state.update {
+            it.copy(
+                mode = if (settings.mode == AppSettings.MODE_ONLINE) Mode.ONLINE else Mode.OFFLINE,
+                pivotThroughEnglish = settings.pivotThroughEnglish,
+                hasApiKey = settings.hasApiKey,
+                speechRate = settings.speechRate,
+                pitch = settings.pitch
+            )
+        }
+    }
+
+    fun setMode(mode: Mode) {
+        settings.mode = if (mode == Mode.ONLINE) AppSettings.MODE_ONLINE else AppSettings.MODE_OFFLINE
+        _state.update { it.copy(mode = mode) }
+    }
+
+    fun setPivot(enabled: Boolean) {
+        settings.pivotThroughEnglish = enabled
+        _state.update { it.copy(pivotThroughEnglish = enabled) }
+    }
+
+    fun saveApiKey(key: String) {
+        settings.apiKey = key
+        _state.update { it.copy(hasApiKey = settings.hasApiKey) }
+    }
+
+    /**
+     * Asks the device's recognition service for its language list, so an
+     * Arabic-less ROM is detected up front instead of failing on the mic press.
+     */
+    private fun probeSpeech() {
+        val app = getApplication<Application>()
+        SpeechLanguageProbe.probe(app) { result ->
+            val supported = result.arabicSupported
+            _state.update {
+                it.copy(
+                    recognizerPackage = result.recognizerPackage,
+                    arabicSupported = supported,
+                    speechAvailable = ArabicSpeechRecognizer.isAvailable(app) && supported != false
+                )
+            }
+        }
     }
 
     private fun initTts() {
@@ -118,7 +220,119 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val ok = result == TextToSpeech.LANG_AVAILABLE ||
             result == TextToSpeech.LANG_COUNTRY_AVAILABLE ||
             result == TextToSpeech.LANG_COUNTRY_VAR_AVAILABLE
-        _state.update { it.copy(ttsState = if (ok) TtsState.READY else TtsState.MISSING_VOICE) }
+        if (!ok) {
+            _state.update { it.copy(ttsState = TtsState.MISSING_VOICE) }
+            return
+        }
+        _state.update { it.copy(ttsState = TtsState.READY) }
+        loadVoices(engine)
+    }
+
+    /**
+     * Lists every Russian voice the engine offers, picks the best one (highest
+     * quality, network voices first because they are the neural ones) and
+     * applies the saved rate and pitch.
+     */
+    private fun loadVoices(engine: TextToSpeech) {
+        val all = try {
+            engine.voices.orEmpty()
+        } catch (e: Exception) {
+            emptySet<Voice>()
+        }
+        val options = all
+            .filter { it.locale.language.equals("ru", ignoreCase = true) }
+            .map {
+                VoiceOption(
+                    name = it.name,
+                    quality = it.quality,
+                    needsNetwork = it.isNetworkConnectionRequired,
+                    gender = guessGender(it.name)
+                )
+            }
+            .sortedWith(
+                compareBy<VoiceOption> { if (it.gender == Gender.MALE) 0 else if (it.gender == Gender.UNKNOWN) 1 else 2 }
+                    .thenByDescending { it.quality }
+                    .thenByDescending { it.needsNetwork }
+                    .thenBy { it.name }
+            )
+
+        val saved = settings.voiceName
+        val chosen = options.firstOrNull { it.name == saved } ?: options.firstOrNull()
+
+        if (chosen != null) {
+            try {
+                all.firstOrNull { it.name == chosen.name }?.let { engine.voice = it }
+            } catch (_: Exception) {
+            }
+        }
+        applyRateAndPitch(engine)
+
+        val hasMale = options.any { it.gender == Gender.MALE }
+        val note = when {
+            options.isEmpty() -> "مفيش أي صوت روسي على الجهاز. ثبّت بيانات صوت روسي من إعدادات الصوت."
+            options.size == 1 && options.first().quality <= Voice.QUALITY_NORMAL ->
+                "الجهاز فيه صوت روسي واحد بس وجودته ${options.first().qualityLabel}. ده اللي بيخلي الصوت يبان روبوتي."
+            options.all { it.quality <= Voice.QUALITY_LOW } ->
+                "كل الأصوات الروسية على الجهاز جودتها منخفضة. الصوت الطبيعي محتاج TTS سحابي."
+            !hasMale -> "مفيش صوت روسي مكتوب عليه إنه رجولي. جرّب الأصوات من الليستة واختار اللي تحبه، وهيفضل محفوظ."
+            else -> null
+        }
+
+        _state.update {
+            it.copy(
+                voices = options,
+                selectedVoice = chosen?.name,
+                voiceNote = note
+            )
+        }
+    }
+
+    /**
+     * Android has no gender API for TTS voices, so this reads the usual naming
+     * hints (male/female in the name, or the Google Cloud "B"/"D" variant) and
+     * says "unknown" when there is nothing to go on.
+     */
+    private fun guessGender(name: String): Gender {
+        val n = name.lowercase(Locale.US)
+        val femaleHints = listOf("female", "fem-", "-fem", "woman", "жен")
+        val maleHints = listOf("male", "masc", "man-", "муж", "muzh")
+        if (femaleHints.any { n.contains(it) }) return Gender.FEMALE
+        if (maleHints.any { n.contains(it) }) return Gender.MALE
+        val variant = Regex("-(standard|wavenet|neural2|studio|polyglot)-([a-d])$").find(n)
+        if (variant != null) {
+            return if (variant.groupValues[2] in listOf("b", "d")) Gender.MALE else Gender.FEMALE
+        }
+        return Gender.UNKNOWN
+    }
+
+    private fun applyRateAndPitch(engine: TextToSpeech) {
+        try {
+            engine.setSpeechRate(settings.speechRate.coerceIn(0.5f, 1.6f))
+            engine.setPitch(settings.pitch.coerceIn(0.6f, 1.4f))
+        } catch (_: Exception) {
+        }
+    }
+
+    fun selectVoice(name: String) {
+        settings.voiceName = name
+        val engine = tts ?: return
+        try {
+            engine.voices?.firstOrNull { it.name == name }?.let { engine.voice = it }
+        } catch (_: Exception) {
+        }
+        _state.update { it.copy(selectedVoice = name) }
+    }
+
+    fun setSpeechRate(value: Float) {
+        settings.speechRate = value
+        tts?.let { applyRateAndPitch(it) }
+        _state.update { it.copy(speechRate = value) }
+    }
+
+    fun setPitch(value: Float) {
+        settings.pitch = value
+        tts?.let { applyRateAndPitch(it) }
+        _state.update { it.copy(pitch = value) }
     }
 
     private val progressListener = object : UtteranceProgressListener() {
@@ -141,9 +355,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (utteranceId != null) {
                 synthJobs.remove(utteranceId)?.completeExceptionally(IOException("tts error $errorCode"))
             }
+            fallBackToLocalVoice()
             _state.update {
                 it.copy(phase = Phase.IDLE, error = "النطق فشل (كود $errorCode). جرّب تثبيت صوت روسي.")
             }
+        }
+    }
+
+    private var fellBackToLocal = false
+
+    /** A network voice fails without internet; switch to the best local one once. */
+    private fun fallBackToLocalVoice() {
+        if (fellBackToLocal) return
+        val engine = tts ?: return
+        val current = _state.value.voices.firstOrNull { it.name == _state.value.selectedVoice }
+        if (current == null || !current.needsNetwork) return
+        val local = _state.value.voices.firstOrNull { !it.needsNetwork } ?: return
+        fellBackToLocal = true
+        try {
+            engine.voices?.firstOrNull { it.name == local.name }?.let { engine.voice = it }
+        } catch (_: Exception) {
+        }
+        _state.update {
+            it.copy(
+                selectedVoice = local.name,
+                error = "الصوت المختار محتاج نت، فاستخدمت ${local.shortName} المحلي."
+            )
         }
     }
 
@@ -252,15 +489,41 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(russian = "", phase = Phase.IDLE) }
             return
         }
+        val prepared = EgyptianNormalizer.normalize(text)
         _state.update {
-            it.copy(phase = Phase.TRANSLATING, error = null, downloadingModel = !modelReady)
+            it.copy(
+                phase = Phase.TRANSLATING,
+                error = null,
+                downloadingModel = !modelReady,
+                normalizedPreview = prepared
+            )
         }
         try {
             if (!modelReady) {
                 translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
                 modelReady = true
             }
-            val result = translator.translate(text).await()
+            val result = if (_state.value.pivotThroughEnglish) {
+                val arEn = arEnTranslator ?: Translation.getClient(
+                    TranslatorOptions.Builder()
+                        .setSourceLanguage(TranslateLanguage.ARABIC)
+                        .setTargetLanguage(TranslateLanguage.ENGLISH)
+                        .build()
+                ).also { arEnTranslator = it }
+                val enRu = enRuTranslator ?: Translation.getClient(
+                    TranslatorOptions.Builder()
+                        .setSourceLanguage(TranslateLanguage.ENGLISH)
+                        .setTargetLanguage(TranslateLanguage.RUSSIAN)
+                        .build()
+                ).also { enRuTranslator = it }
+                val conditions = DownloadConditions.Builder().build()
+                arEn.downloadModelIfNeeded(conditions).await()
+                enRu.downloadModelIfNeeded(conditions).await()
+                val english = arEn.translate(prepared).await()
+                enRu.translate(english).await()
+            } else {
+                translator.translate(prepared).await()
+            }
             _state.update {
                 it.copy(phase = Phase.IDLE, russian = result, downloadingModel = false, error = null)
             }

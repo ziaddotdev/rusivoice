@@ -65,7 +65,13 @@ class MainActivity : ComponentActivity() {
                     onShare = vm::shareAudio,
                     onOpenTtsInstall = vm::openTtsInstall,
                     onOpenTtsSettings = vm::openTtsSettings,
-                    onDismissError = vm::dismissError
+                    onDismissError = vm::dismissError,
+                    onModeChange = vm::setMode,
+                    onPivotChange = vm::setPivot,
+                    onSaveApiKey = vm::saveApiKey,
+                    onSelectVoice = vm::selectVoice,
+                    onRateChange = vm::setSpeechRate,
+                    onPitchChange = vm::setPitch
                 )
             }
         }
